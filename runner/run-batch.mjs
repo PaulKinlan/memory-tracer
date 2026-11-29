@@ -24,8 +24,10 @@
  * (chrome-devtools-mcp --isolated), so concurrent runs don't share state.
  */
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Claude invokes the project skill directly; the other CLIs don't read
 // .claude/skills, so they're pointed at the SKILL.md file, which is plain
@@ -34,7 +36,7 @@ const skillPrompt = (url, siteDir) =>
   `Read the file .claude/skills/memory-audit/SKILL.md and follow its ` +
   `instructions exactly, with these arguments: ${url} --out ${siteDir}`;
 
-const AGENTS = {
+export const AGENTS = {
   claude: {
     bin: 'claude',
     prompt: (url, siteDir) => `/memory-audit ${url} --out ${siteDir}`,
@@ -69,73 +71,87 @@ const AGENTS = {
   },
 };
 
-const args = parseArgs(process.argv.slice(2));
-const agentName = args.agent ?? 'claude';
-const agent = AGENTS[agentName];
-if (!agent) {
-  console.error(`Unknown agent "${agentName}". Choose one of: ${Object.keys(AGENTS).join(', ')}`);
-  process.exit(1);
-}
-
-const outDir = args.out ?? 'reports';
-const concurrency = Number(args.concurrency ?? 2);
-const maxTurns = Number(args['max-turns'] ?? 80);
-const verbose = Boolean(args.verbose);
-
-const urls = await collectUrls();
-if (!urls.length) {
-  console.error(
-    'No URLs to audit. Pass them as arguments or via a file:\n' +
-    '  npm run batch -- https://example.com https://example.org\n' +
-    '  npm run batch -- --urls urls/sample.txt\n' +
-    '(with neither, urls/sample.txt is used if it exists)'
-  );
-  process.exit(1);
-}
-
-console.log(`${urls.length} URLs via ${agentName}, concurrency ${concurrency}, output → ${outDir}/${agentName}/`);
-
-const queue = [...urls];
-const failures = [];
-await Promise.all(Array.from({ length: concurrency }, worker));
-
-console.log(`Done. ${failures.length} failure(s).`);
-if (failures.length) {
-  console.log(failures.map((f) => `  ${f.url}: ${f.reason}`).join('\n'));
-  process.exitCode = 1;
-}
-
-async function worker() {
-  while (queue.length) {
-    const url = queue.shift();
-    const siteDir = join(outDir, agentName, slugify(url));
-
-    if (await exists(join(siteDir, 'report.json'))) {
-      console.log(`skip (exists)  ${url}`);
-      continue;
-    }
-    if (args['dry-run']) {
-      const prompt = agent.prompt(url, siteDir);
-      console.log(`would run      ${agent.bin} ${agent.args(prompt, { maxTurns }).join(' ')}`);
-      continue;
-    }
-
-    await mkdir(siteDir, { recursive: true });
-    console.log(`auditing       ${url}`);
-    try {
-      const result = await runAgent(url, siteDir);
-      await writeFile(join(siteDir, 'run.json'), result);
-      const ok = await exists(join(siteDir, 'report.json'));
-      console.log(`${ok ? 'done' : 'NO REPORT'}     ${url}`);
-      if (!ok) failures.push({ url, reason: 'finished without report.json' });
-    } catch (err) {
-      failures.push({ url, reason: String(err) });
-      console.error(`failed         ${url}: ${err}`);
+export function parseArgs(argv) {
+  const out = { _: [] };
+  const valueFlags = new Set(['urls', 'agent', 'concurrency', 'out', 'max-turns']);
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = token.slice(2, eqIdx);
+        out[key] = token.slice(eqIdx + 1);
+      } else {
+        const key = token.slice(2);
+        const next = argv[i + 1];
+        if (valueFlags.has(key)) {
+          if (next === undefined || next.startsWith('--')) {
+            throw new Error(`Missing value for --${key}`);
+          }
+          out[key] = next;
+          i++;
+        } else {
+          out[key] = true;
+        }
+      }
+    } else {
+      out._.push(token);
     }
   }
+  return out;
 }
 
-function runAgent(url, siteDir) {
+export function slugify(url) {
+  return new URL(url).host.replace(/[^a-z0-9.-]/gi, '_');
+}
+
+export async function exists(path) {
+  return access(path).then(() => true, () => false);
+}
+
+// Buffers chunks into whole lines so concurrent agents' output doesn't
+// interleave mid-line, prefixing each line for attribution.
+export function linePrinter(prefix, stream) {
+  let buffer = '';
+  const print = (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) stream.write(`${prefix}${line}\n`);
+  };
+  print.flush = () => {
+    if (buffer) stream.write(`${prefix}${buffer}\n`);
+    buffer = '';
+  };
+  return print;
+}
+
+export async function collectUrls(args, { defaultUrlsFile = 'urls/sample.txt', warn = console.warn } = {}) {
+  const candidates = [...(args._ ?? [])];
+  const urlsFile = args.urls ?? (candidates.length ? null : defaultUrlsFile);
+  if (urlsFile) {
+    let content = '';
+    try {
+      content = await readFile(urlsFile, 'utf8');
+    } catch (err) {
+      // The implicit sample.txt fallback is allowed to be absent;
+      // an explicitly requested file is not.
+      if (args.urls) {
+        throw new Error(`Could not read --urls file "${urlsFile}": ${err.message}`);
+      }
+    }
+    candidates.push(
+      ...content.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
+    );
+  }
+  return candidates.filter((candidate) => {
+    if (URL.canParse(candidate)) return true;
+    warn(`skipping invalid URL: ${candidate}`);
+    return false;
+  });
+}
+
+function runAgentProcess(agent, url, siteDir, { maxTurns, verbose }) {
   const prompt = agent.prompt(url, siteDir);
   const cliArgs = agent.args(prompt, { maxTurns });
   const slug = slugify(url);
@@ -157,69 +173,106 @@ function runAgent(url, siteDir) {
   });
 }
 
-// Buffers chunks into whole lines so concurrent agents' output doesn't
-// interleave mid-line, prefixing each line for attribution.
-function linePrinter(prefix, stream) {
-  let buffer = '';
-  const print = (chunk) => {
-    buffer += chunk;
-    const lines = buffer.split('\n');
-    buffer = lines.pop();
-    for (const line of lines) stream.write(`${prefix}${line}\n`);
-  };
-  print.flush = () => {
-    if (buffer) stream.write(`${prefix}${buffer}\n`);
-    buffer = '';
-  };
-  return print;
-}
+export async function runBatch(argv = process.argv.slice(2), { log = console.log, error = console.error, warn = console.warn } = {}) {
+  let args;
+  try {
+    args = parseArgs(argv);
+  } catch (err) {
+    error(err.message);
+    return { exitCode: 1, failures: [] };
+  }
 
-async function collectUrls() {
-  const candidates = [...args._];
-  const urlsFile = args.urls ?? (candidates.length ? null : 'urls/sample.txt');
-  if (urlsFile) {
-    let content = '';
-    try {
-      content = await readFile(urlsFile, 'utf8');
-    } catch (err) {
-      // The implicit sample.txt fallback is allowed to be absent;
-      // an explicitly requested file is not.
-      if (args.urls) {
-        console.error(`Could not read --urls file "${urlsFile}": ${err.message}`);
-        process.exit(1);
+  const agentName = args.agent ?? 'claude';
+  const agent = AGENTS[agentName];
+  if (!agent) {
+    error(`Unknown agent "${agentName}". Choose one of: ${Object.keys(AGENTS).join(', ')}`);
+    return { exitCode: 1, failures: [] };
+  }
+
+  const outDir = args.out ?? 'reports';
+  const concurrency = Number(args.concurrency ?? 2);
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    error(`Invalid --concurrency "${args.concurrency}". Must be a positive integer.`);
+    return { exitCode: 1, failures: [] };
+  }
+  const maxTurns = Number(args['max-turns'] ?? 80);
+  if (!Number.isInteger(maxTurns) || maxTurns < 1) {
+    error(`Invalid --max-turns "${args['max-turns']}". Must be a positive integer.`);
+    return { exitCode: 1, failures: [] };
+  }
+  const verbose = Boolean(args.verbose);
+
+  let urls;
+  try {
+    urls = await collectUrls(args, { warn });
+  } catch (err) {
+    error(err.message);
+    return { exitCode: 1, failures: [] };
+  }
+
+  if (!urls.length) {
+    error(
+      'No URLs to audit. Pass them as arguments or via a file:\n' +
+      '  npm run batch -- https://example.com https://example.org\n' +
+      '  npm run batch -- --urls urls/sample.txt\n' +
+      '(with neither, urls/sample.txt is used if it exists)'
+    );
+    return { exitCode: 1, failures: [] };
+  }
+
+  log(`${urls.length} URLs via ${agentName}, concurrency ${concurrency}, output → ${outDir}/${agentName}/`);
+
+  const queue = [...urls];
+  const failures = [];
+  const planned = [];
+
+  async function worker() {
+    while (queue.length) {
+      const url = queue.shift();
+      const siteDir = join(outDir, agentName, slugify(url));
+
+      if (await exists(join(siteDir, 'report.json'))) {
+        log(`skip (exists)  ${url}`);
+        continue;
+      }
+      if (args['dry-run']) {
+        const prompt = agent.prompt(url, siteDir);
+        const cmd = `${agent.bin} ${agent.args(prompt, { maxTurns }).join(' ')}`;
+        planned.push({ url, siteDir, cmd });
+        log(`would run      ${cmd}`);
+        continue;
+      }
+
+      await mkdir(siteDir, { recursive: true });
+      log(`auditing       ${url}`);
+      try {
+        const result = await runAgentProcess(agent, url, siteDir, { maxTurns, verbose });
+        await writeFile(join(siteDir, 'run.json'), result);
+        const ok = await exists(join(siteDir, 'report.json'));
+        log(`${ok ? 'done' : 'NO REPORT'}     ${url}`);
+        if (!ok) failures.push({ url, reason: 'finished without report.json' });
+      } catch (err) {
+        failures.push({ url, reason: String(err) });
+        error(`failed         ${url}: ${err}`);
       }
     }
-    candidates.push(
-      ...content.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
-    );
   }
-  return candidates.filter((candidate) => {
-    if (URL.canParse(candidate)) return true;
-    console.warn(`skipping invalid URL: ${candidate}`);
-    return false;
-  });
-}
 
-function slugify(url) {
-  return new URL(url).host.replace(/[^a-z0-9.-]/gi, '_');
-}
+  await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, worker));
 
-async function exists(path) {
-  return access(path).then(() => true, () => false);
-}
-
-function parseArgs(argv) {
-  const out = { _: [] };
-  const valueFlags = new Set(['urls', 'agent', 'concurrency', 'out', 'max-turns']);
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i].startsWith('--')) {
-      const key = argv[i].slice(2);
-      const next = argv[i + 1];
-      if (valueFlags.has(key) && next !== undefined) { out[key] = next; i++; }
-      else out[key] = true;
-    } else {
-      out._.push(argv[i]);
-    }
+  log(`Done. ${failures.length} failure(s).`);
+  if (failures.length) {
+    log(failures.map((f) => `  ${f.url}: ${f.reason}`).join('\n'));
+    return { exitCode: 1, failures, planned };
   }
-  return out;
+  return { exitCode: 0, failures, planned };
+}
+
+const isMain = Boolean(
+  process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+);
+
+if (isMain) {
+  const { exitCode } = await runBatch(process.argv.slice(2));
+  if (exitCode !== 0) process.exitCode = exitCode;
 }

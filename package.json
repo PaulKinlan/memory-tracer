@@ -3,12 +3,18 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "license": "Apache-2.0",
   "description": "Agent-driven memory leak auditing for websites via chrome-devtools-mcp",
   "scripts": {
     "playground": "npx -y serve playground -l 8080",
     "batch": "node runner/run-batch.mjs",
-    "aggregate": "node aggregate/aggregate.mjs"
+    "aggregate": "node aggregate/aggregate.mjs",
+    "mcp": "node mcp/skills-server.mjs",
+    "check": "for f in runner/*.mjs aggregate/*.mjs mcp/*.mjs playground/*.js playground/scenarios/*.js tests/*.test.mjs; do node --check \"$f\" || exit 1; done",
+    "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "chrome-devtools-mcp": "^1.2.0",
