@@ -10,7 +10,13 @@ class DashboardModel {
 // App-wide singleton event bus — common SPA pattern, and a classic leak
 // vector: views that subscribe but never unsubscribe are retained forever.
 const bus = new EventTarget();
-setInterval(() => bus.dispatchEvent(new Event('tick')), 1000);
+let busStarted = false;
+function ensureBusTicking() {
+  if (busStarted) return;
+  busStarted = true;
+  const timer = setInterval(() => bus.dispatchEvent(new Event('tick')), 1000);
+  timer.unref?.();
+}
 
 export default {
   id: 'spa-views',
@@ -25,6 +31,7 @@ export default {
     'route-cycle test), then snapshot. Look for DashboardModel instances — ' +
     'one per visit in leaky mode.',
   mount(section, mode) {
+    ensureBusTicking();
     const model = new DashboardModel();
     const readout = el('p', { className: 'status', textContent: 'Waiting for first tick…' });
     const onTick = () => {
