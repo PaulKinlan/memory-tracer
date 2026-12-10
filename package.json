@@ -17,8 +17,8 @@
     "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
-    "chrome-devtools-mcp": "^1.2.0",
-    "puppeteer": "^25.1.0"
+    "chrome-devtools-mcp": "^1.15.0",
+    "puppeteer": "^26.0.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
